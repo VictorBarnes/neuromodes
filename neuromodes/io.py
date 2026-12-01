@@ -329,10 +329,10 @@ def _cache_output(
     if cache_dir is None:
         cache_dir = getenv("CACHE_DIR")
         if cache_dir is None:
+            print("No cache directory specified. Using default cache directory: ~/.neuromodes_cache")
             cache_dir = Path.home() / ".neuromodes_cache"
-        print(f"Using cache directory at {cache_dir}. To cache elsewhere, set cache_dir.")  
 
-    cache_dir = Path(cache_dir)
+    cache_dir = Path(cache_dir).expanduser()
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     # Return cached version of the function
