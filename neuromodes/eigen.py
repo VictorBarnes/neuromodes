@@ -118,6 +118,7 @@ class EigenSolver(Solver):
         # Assign attributes
         self.geometry = geometry
         self.n_verts = geometry.v.shape[0]  # Nicety
+        self.n_cells = geometry.t.shape[0]
         self.mask = mask
         self._dtype = _validate_dtype(dtype)
         self.use_cholmod = False  # Permit lapy.eigs()
@@ -158,8 +159,8 @@ class EigenSolver(Solver):
     @property
     def aniso(self) -> NDArray[np.floating] | None:
         """
-        The vertex-level directional anisotropy map used to modify the stiffness matrix,
-        or ``None`` if not used.
+        The triangle-level directional anisotropy map used to modify the stiffness matrix, or
+        ``None`` if not used.
         """
         return self._aniso
     
@@ -231,7 +232,7 @@ class EigenSolver(Solver):
             )
         if self.mask is not None:
             str_out += f' ({np.sum(self.mask == 0)} others masked out)'
-        str_out += f', {self.geometry.t.shape[0]} {elem_type}'
+        str_out += f', {self.n_cells} {elem_type}'
 
         # FEM matrices and modes
         if self._mass is not None:
@@ -251,7 +252,7 @@ class EigenSolver(Solver):
         smoothit: int = 10,
     ) -> NDArray[np.floating]:
         """
-        Compute vertex-level directional anisotropy from the gradient of a scalar map.
+        Compute triangle-level directional anisotropy from the gradient of a scalar map.
 
         This is a wrapper for
         :func:`~neuromodes.mesh.compute_gradient_aniso`. Note that ``geometry`` is
@@ -271,7 +272,7 @@ class EigenSolver(Solver):
         smoothit: int = 10,
     ) -> NDArray[np.floating]:
         """
-        Compute vertex-level directional anisotropy from principal curvatures.
+        Compute triangle-level directional anisotropy from principal curvatures.
 
         This is a wrapper for
         :func:`~neuromodes.mesh.compute_curvature_aniso`. Note that ``geometry`` is
@@ -292,9 +293,9 @@ class EigenSolver(Solver):
         """
         This method computes the Laplace-Beltrami operator via the LaPy package [1]_ [2]_,
         optionally incorporating spatial heterogeneity [3]_ [4]_ and anisotropy. The resulting ``mass`` and
-        ``stiffness`` matrices are cached as attributes. Note that changing ``lump`` or ``hetero``
-        will invalidate any existing ``emodes`` and ``evals`` attributes, and these will be reset to
-        ``None``.
+        ``stiffness`` matrices are cached as attributes. Note that changing ``lump``, ``hetero``, or
+        ``aniso`` will invalidate any existing ``emodes`` and ``evals`` attributes, and these will
+        be reset to ``None``.
 
         Parameters
         ----------
@@ -309,9 +310,10 @@ class EigenSolver(Solver):
             range [0, 2] (see rescaling functions :func:`~neuromodes.stats.zscorew` and
             :func:`~neuromodes.stats.sigmoid_rescale`). Default is ``None``. 
         aniso : array-like, optional
-            Vertex-level directional anisotropy factors of shape ``(n_verts, 2)``. The two
-            columns correspond to the local principal tangent directions used by the
-            anisotropic finite element formulation. If ``None``, diffusion is isotropic.
+            For surface meshes, triangle-level directional anisotropy factors of shape
+            ``(n_triangles, 2)``. The two columns correspond to each triangle's local principal
+            tangent directions used by the anisotropic finite element formulation. Anisotropy is
+            not supported for volume meshes. If ``None``, diffusion is isotropic.
             Use :meth:`compute_gradient_aniso` or :meth:`compute_curvature_aniso` to
             construct this array. Default is ``None``.
 
@@ -332,6 +334,9 @@ class EigenSolver(Solver):
         ..  [4] Andreux, M., et al. (2015). Anisotropic Laplace-Beltrami Operators for Shape
             Analysis, Computer Vision. https://doi.org/10.1007/978-3-319-16220-1_21
         """
+        if aniso is not None and is_vol(self.geometry):
+            raise ValueError("aniso is only supported for surface meshes.")
+
         # For the LBO to be SPSD, hetero must be non-negative
         for name, map_ in (("hetero", hetero), ("aniso", aniso)):
             if map_ is not None and np.any(map_ < 0):
@@ -362,9 +367,10 @@ class EigenSolver(Solver):
             self._n_modes = None
             if aniso is not None:
                 aniso = np.asarray_chkfinite(aniso)
-                if aniso.shape != (self.n_verts, 2):
+                if aniso.shape != (self.n_cells, 2):
                     raise ValueError(
-                        f"aniso must have shape (n_verts, 2) = ({self.n_verts}, 2)."
+                        "aniso must have shape (n_triangles, 2) = "
+                        f"({self.n_cells}, 2)."
                     )
             self._aniso = aniso
         
@@ -379,6 +385,7 @@ class EigenSolver(Solver):
         # LaPy has no method to compute only stiffness, so this recomputes mass as well
         if self._stiffness is None:
             if is_vol(self.geometry):
+                #TODO: implement anisotropy for volumes
                 if self.hetero is None:
                     # Compute FEM matrices under homogeneous LBO
                     self._stiffness, self._mass = self._fem_tetra(
@@ -390,7 +397,7 @@ class EigenSolver(Solver):
                         self.geometry, self.hetero, lump, dtype=self.dtype
                     )
             else:  # surface
-                if self.hetero is None:
+                if self.hetero is None and self.aniso is None:
                     self._stiffness, self._mass = self._fem_tria(
                         self.geometry, lump, dtype=self.dtype
                     )
@@ -402,7 +409,7 @@ class EigenSolver(Solver):
 
                     # Map hetero vertices to triangles
                     if self.hetero is None:
-                        hetero_tria = np.ones(self.geometry.t.shape[0])
+                        hetero_tria = np.ones(self.n_cells)
                     else:
                         hetero_tria = self.geometry.map_vfunc_to_tfunc(self.hetero)
 
@@ -410,8 +417,7 @@ class EigenSolver(Solver):
                     if self.aniso is None:
                         aniso_mat = np.stack((hetero_tria, hetero_tria), axis=1)
                     else:
-                        aniso_tria = self.geometry.map_vfunc_to_tfunc(self.aniso)
-                        aniso_mat = hetero_tria[:, np.newaxis] * aniso_tria
+                        aniso_mat = hetero_tria[:, np.newaxis] * self.aniso
 
                     # Compute FEM matrices under heterogeneous LBO
                     self._stiffness, self._mass = self._fem_tria_aniso(
@@ -448,9 +454,10 @@ class EigenSolver(Solver):
             range [0, 2] (see rescaling functions :func:`~neuromodes.stats.zscorew` and
             :func:`~neuromodes.stats.sigmoid_rescale`). Default is ``None``.
         aniso : array-like, optional
-            Vertex-level directional anisotropy factors of shape ``(n_verts, 2)``. The two
-            columns correspond to the local principal tangent directions used by the
-            anisotropic finite element formulation. If ``None``, diffusion is isotropic.
+            For surface meshes, triangle-level directional anisotropy factors of shape
+            ``(n_triangles, 2)``. The two columns correspond to each triangle's local principal
+            tangent directions used by the anisotropic finite element formulation. Anisotropy is
+            not supported for volume meshes. If ``None``, diffusion is isotropic.
             Use :meth:`compute_gradient_aniso` or :meth:`compute_curvature_aniso` to
             construct this array. Default is ``None``.
         lump: bool, optional

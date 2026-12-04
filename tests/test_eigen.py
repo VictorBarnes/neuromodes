@@ -123,8 +123,8 @@ def test_gradient_aniso(surf_medmask):
 
     aniso = aniso_solver.compute_gradient_aniso(aniso_map, beta=1.0)
 
-    assert aniso.shape == (aniso_solver.n_verts, 2), \
-        'Gradient-based anisotropy does not have shape (n_verts, 2).'
+    assert aniso.shape == (aniso_solver.n_cells, 2), \
+        'Gradient-based anisotropy does not have shape (n_triangles, 2).'
     assert np.all(np.isfinite(aniso)), \
         'Gradient-based anisotropy contains non-finite values.'
     assert np.all(aniso > 0), \
@@ -188,18 +188,36 @@ def test_curvature_aniso_zero(surf_medmask):
 def test_invalid_aniso_shape(surf_medmask):
     surf, medmask = surf_medmask
     aniso_solver = EigenSolver(surf, mask=medmask)
-    bad_aniso = np.ones((10, 2))
+    bad_aniso = np.ones((aniso_solver.n_verts, 2))
 
     with pytest.raises(
         ValueError,
-        match=r"aniso must have shape \(n_verts, 2\) = \(3619, 2\)."
+        match=(
+            rf"aniso must have shape \(n_triangles, 2\) = "
+            rf"\({aniso_solver.n_cells}, 2\)\."
+        )
     ):
         aniso_solver.compute_lbo(aniso=bad_aniso)
+
+def test_aniso_unsupported_for_volumes():
+    geometry = TetMesh(
+        v=np.array([
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ]),
+        t=np.array([[0, 1, 2, 3]]),
+    )
+    solver = EigenSolver(geometry)
+
+    with pytest.raises(ValueError, match="aniso is only supported for surface meshes"):
+        solver.compute_lbo(aniso=np.ones((solver.n_cells, 2)))
 
 def test_invalid_aniso_values(surf_medmask):
     surf, medmask = surf_medmask
     aniso_solver = EigenSolver(surf, mask=medmask)
-    bad_aniso = np.ones((aniso_solver.n_verts, 2))
+    bad_aniso = np.ones((aniso_solver.n_cells, 2))
     bad_aniso[0, 0] = np.nan
 
     with pytest.raises(ValueError, match="array must not contain infs or NaNs"):

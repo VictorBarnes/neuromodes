@@ -328,7 +328,7 @@ def compute_gradient_aniso(
     smoothit: int = 10,
 ) -> NDArray[np.floating]:
     """
-    Compute vertex-level directional anisotropy from the gradient of a scalar map.
+    Compute triangle-level directional anisotropy from the gradient of a scalar map.
 
     Positive ``beta`` enhances diffusion parallel to the gradient of ``aniso_map`` and
     reduces diffusion perpendicular to it. Negative ``beta`` has the opposite effect.
@@ -348,7 +348,7 @@ def compute_gradient_aniso(
     Returns
     -------
     numpy.ndarray
-        Directional anisotropy factors of shape ``(n_verts, 2)``. The two columns
+        Directional anisotropy factors of shape ``(n_triangles, 2)``. The two columns
         correspond to the local principal tangent directions returned by
         ``TriaMesh.curvature_tria()``.
     """
@@ -390,7 +390,7 @@ def compute_gradient_aniso(
 
     aniso_tria = np.column_stack((aniso_u1, aniso_u2))
 
-    return geometry.map_tfunc_to_vfunc(aniso_tria)
+    return aniso_tria
 
 def compute_curvature_aniso(
     geometry: TriaMesh,
@@ -398,7 +398,7 @@ def compute_curvature_aniso(
     smoothit: int = 10,
 ) -> NDArray[np.floating]:
     """
-    Compute vertex-level directional anisotropy from principal curvatures.
+    Compute triangle-level directional anisotropy from principal curvatures.
 
     Parameters
     ----------
@@ -415,7 +415,7 @@ def compute_curvature_aniso(
     Returns
     -------
     numpy.ndarray
-        Directional anisotropy factors of shape ``(n_verts, 2)``.
+        Directional anisotropy factors of shape ``(n_triangles, 2)``.
     """
     if np.isscalar(aniso_curv):
         a1 = a2 = float(aniso_curv)
@@ -441,4 +441,4 @@ def compute_curvature_aniso(
 
     aniso_tria = np.column_stack((aniso_u1, aniso_u2))
 
-    return geometry.map_tfunc_to_vfunc(aniso_tria)
+    return aniso_tria
