@@ -19,8 +19,6 @@ from neuromodes.io import read_surf, read_vol
 from neuromodes.mesh import (
     check_surf,
     check_vol,
-    compute_curvature_aniso,
-    compute_gradient_aniso,
     is_vol,
     mask_mesh,
 )
@@ -258,13 +256,14 @@ class EigenSolver(Solver):
         :func:`~neuromodes.mesh.compute_gradient_aniso`. Note that ``geometry`` is
         passed automatically by the ``EigenSolver`` instance.
         """
-        return compute_gradient_aniso(
+        from neuromodes.mesh import compute_gradient_aniso as _compute_gradient_aniso
+
+        return _compute_gradient_aniso(
             geometry=self.geometry,
             aniso_map=aniso_map,
             beta=beta,
             smoothit=smoothit,
         )
-
 
     def compute_curvature_aniso(
         self,
@@ -278,7 +277,9 @@ class EigenSolver(Solver):
         :func:`~neuromodes.mesh.compute_curvature_aniso`. Note that ``geometry`` is
         passed automatically by the ``EigenSolver`` instance.
         """
-        return compute_curvature_aniso(
+        from neuromodes.mesh import compute_curvature_aniso as _compute_curvature_aniso
+
+        return _compute_curvature_aniso(
             geometry=self.geometry,
             aniso_curv=aniso_curv,
             smoothit=smoothit,
