@@ -325,7 +325,7 @@ def compute_gradient_aniso(
     geometry: TriaMesh,
     aniso_map: NDArray[np.floating],
     beta: float = 1.0,
-    smoothit: int = 10,
+    smoothit: int = 3,
 ) -> NDArray[np.floating]:
     """
     Compute triangle-level directional anisotropy from the gradient of a scalar map.
@@ -343,7 +343,7 @@ def compute_gradient_aniso(
         Strength of directional anisotropy. Default is ``1.0``.
     smoothit : int, optional
         Number of smoothing iterations used when computing principal curvature
-        directions. Default is ``10``.
+        directions. Default is ``3``.
 
     Returns
     -------
@@ -395,7 +395,7 @@ def compute_gradient_aniso(
 def compute_curvature_aniso(
     geometry: TriaMesh,
     aniso_curv: float | tuple[float, float],
-    smoothit: int = 10,
+    smoothit: int = 3,
 ) -> NDArray[np.floating]:
     """
     Compute triangle-level directional anisotropy from principal curvatures.
@@ -410,7 +410,7 @@ def compute_curvature_aniso(
         diffusion along ``u1`` and ``a2`` modifies diffusion along ``u2``.
     smoothit : int, optional
         Number of smoothing iterations used when computing principal curvatures.
-        Default is ``10``.
+        Default is ``3``.
 
     Returns
     -------

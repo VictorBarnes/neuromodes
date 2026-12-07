@@ -247,7 +247,7 @@ class EigenSolver(Solver):
         self,
         aniso_map: NDArray[np.floating],
         beta: float = 1.0,
-        smoothit: int = 10,
+        smoothit: int = 3,
     ) -> NDArray[np.floating]:
         """
         Compute triangle-level directional anisotropy from the gradient of a scalar map.
@@ -268,7 +268,7 @@ class EigenSolver(Solver):
     def compute_curvature_aniso(
         self,
         aniso_curv: float | tuple[float, float],
-        smoothit: int = 10,
+        smoothit: int = 3,
     ) -> NDArray[np.floating]:
         """
         Compute triangle-level directional anisotropy from principal curvatures.
