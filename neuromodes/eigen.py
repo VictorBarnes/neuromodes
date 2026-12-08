@@ -125,6 +125,7 @@ class EigenSolver(Solver):
         self._lump = False
         self._hetero = None
         self._aniso = None
+        self._aniso_basis = None
 
         # Internal caches
         self._mass = None
@@ -161,6 +162,14 @@ class EigenSolver(Solver):
         ``None`` if not used.
         """
         return self._aniso
+
+    @property
+    def aniso_basis(self) -> NDArray[np.floating] | None:
+        """
+        The per-triangle tangent basis for ``aniso``, of shape ``(n_triangles, 2, 3)``, or
+        ``None`` when the curvature frame is used.
+        """
+        return self._aniso_basis
     
     @property
     def mass(self) -> csc_matrix:
@@ -182,7 +191,15 @@ class EigenSolver(Solver):
         The sparse stiffness matrix of the mesh.
         """
         if self._stiffness is None:
-            self.compute_lbo(lump=self._lump, hetero=self._hetero)
+            self.compute_lbo(
+                lump=self._lump,
+                hetero=self._hetero,
+                aniso=self._aniso,
+                aniso_basis=(
+                    (self._aniso_basis[:, 0], self._aniso_basis[:, 1])
+                    if self._aniso_basis is not None else None
+                ),
+            )
         return self._stiffness
 
     @property
@@ -247,8 +264,7 @@ class EigenSolver(Solver):
         self,
         aniso_map: NDArray[np.floating],
         beta: float = 1.0,
-        smoothit: int = 3,
-    ) -> NDArray[np.floating]:
+    ) -> tuple[NDArray[np.floating], NDArray[np.floating], NDArray[np.floating]]:
         """
         Compute triangle-level directional anisotropy from the gradient of a scalar map.
 
@@ -262,7 +278,6 @@ class EigenSolver(Solver):
             geometry=self.geometry,
             aniso_map=aniso_map,
             beta=beta,
-            smoothit=smoothit,
         )
 
     def compute_curvature_aniso(
@@ -290,13 +305,13 @@ class EigenSolver(Solver):
         lump: bool = False,
         hetero: NDArray[np.floating] | None = None,
         aniso: NDArray[np.floating] | None = None,
+        aniso_basis: tuple[NDArray[np.floating], NDArray[np.floating]] | None = None,
     ) -> EigenSolver:
         """
         This method computes the Laplace-Beltrami operator via the LaPy package [1]_ [2]_,
-        optionally incorporating spatial heterogeneity [3]_ [4]_ and anisotropy. The resulting ``mass`` and
-        ``stiffness`` matrices are cached as attributes. Note that changing ``lump``, ``hetero``, or
-        ``aniso`` will invalidate any existing ``emodes`` and ``evals`` attributes, and these will
-        be reset to ``None``.
+        optionally incorporating spatial heterogeneity [3]_ [4]_ and anisotropy. The resulting
+        ``mass`` and ``stiffness`` matrices are cached as attributes. Changing ``lump``, ``hetero``,
+        ``aniso``, or ``aniso_basis`` invalidates existing ``emodes`` and ``evals``.
 
         Parameters
         ----------
@@ -312,11 +327,17 @@ class EigenSolver(Solver):
             :func:`~neuromodes.stats.sigmoid_rescale`). Default is ``None``. 
         aniso : array-like, optional
             For surface meshes, triangle-level directional anisotropy factors of shape
-            ``(n_triangles, 2)``. The two columns correspond to each triangle's local principal
-            tangent directions used by the anisotropic finite element formulation. Anisotropy is
-            not supported for volume meshes. If ``None``, diffusion is isotropic.
-            Use :meth:`compute_gradient_aniso` or :meth:`compute_curvature_aniso` to
-            construct this array. Default is ``None``.
+            ``(n_triangles, 2)``. The factors are interpreted in the curvature frame unless
+            ``aniso_basis`` is provided. Anisotropy is not supported for volume meshes. If
+            ``None``, diffusion is isotropic. When combined with ``hetero``, heterogeneity scales
+            both factors equally, so it changes the tensor's overall scale while ``aniso`` sets
+            directional bias. Default is ``None``.
+        aniso_basis : tuple of array-like, optional
+            The per-triangle tangent basis ``(u1, u2)`` for ``aniso``, with each array of shape
+            ``(n_triangles, 3)``. The vectors must be finite, unit length, mutually orthogonal, and
+            tangent to the surface. The FEM convention cross-couples factor columns with the
+            gradient axes: column 0 applies along ``u2`` and column 1 along ``u1``. If omitted,
+            the curvature frame is used. Default is ``None``.
 
         Returns
         -------
@@ -335,8 +356,43 @@ class EigenSolver(Solver):
         ..  [4] Andreux, M., et al. (2015). Anisotropic Laplace-Beltrami Operators for Shape
             Analysis, Computer Vision. https://doi.org/10.1007/978-3-319-16220-1_21
         """
-        if aniso is not None and is_vol(self.geometry):
+        if (aniso is not None or aniso_basis is not None) and is_vol(self.geometry):
             raise ValueError("aniso is only supported for surface meshes.")
+        if aniso_basis is not None and aniso is None:
+            raise ValueError("aniso_basis requires aniso.")
+
+        # TODO: consider requiring aniso_basis to be an array of shape (n_triangles, 2, 3) 
+        # instead of a tuple of two arrays since aniso_basis is saved as a single array
+        # in the class.
+        if aniso_basis is None:
+            aniso_basis_array = None
+        else:
+            # TODO: consider whether all these checks are necessary
+            try:
+                u1, u2 = aniso_basis
+            except (TypeError, ValueError) as exc:
+                raise ValueError("aniso_basis must contain two tangent direction arrays.") from exc
+            u1 = np.asarray_chkfinite(u1)
+            u2 = np.asarray_chkfinite(u2)
+            basis_shape = (self.n_cells, 3)
+            if u1.shape != basis_shape or u2.shape != basis_shape:
+                raise ValueError(
+                    "Each direction in aniso_basis must have shape "
+                    f"(n_triangles, 3) = {basis_shape}."
+                )
+            normals = self.geometry.tria_normals()
+            unit_tolerance = 1e-5
+            if (
+                not np.allclose(np.linalg.norm(u1, axis=1), 1, atol=unit_tolerance)
+                or not np.allclose(np.linalg.norm(u2, axis=1), 1, atol=unit_tolerance)
+                or not np.allclose(np.sum(u1 * u2, axis=1), 0, atol=unit_tolerance)
+                or not np.allclose(np.sum(u1 * normals, axis=1), 0, atol=unit_tolerance)
+                or not np.allclose(np.sum(u2 * normals, axis=1), 0, atol=unit_tolerance)
+            ):
+                raise ValueError(
+                    "aniso_basis directions must be orthonormal and tangent to the surface."
+                )
+            aniso_basis_array = np.stack((u1, u2), axis=1)
 
         # For the LBO to be SPSD, hetero must be non-negative
         for name, map_ in (("hetero", hetero), ("aniso", aniso)):
@@ -374,6 +430,13 @@ class EigenSolver(Solver):
                         f"({self.n_cells}, 2)."
                     )
             self._aniso = aniso
+
+        if not np.array_equal(aniso_basis_array, self._aniso_basis):
+            self._stiffness = None
+            self._emodes = None
+            self._evals = None
+            self._n_modes = None
+            self._aniso_basis = aniso_basis_array
         
         if lump != self._lump:
             self._mass = None  # lump affects mass only
@@ -403,10 +466,12 @@ class EigenSolver(Solver):
                         self.geometry, lump, dtype=self.dtype
                     )
                 else:
-                    # Get principal curvatures to define direction of anisotropy
-                    # Note: change of basis into (u1, u2) is not strictly needed for our isotropic
-                    # diffusion tensor, but _fem_tria_aniso performs it
-                    u1, u2, _, _ = self.geometry.curvature_tria()
+                    # If anisotropy is not provided, use the curvature coordinate frame. 
+                    # Else use the user-provided basis.
+                    if self._aniso_basis is None:
+                        u1, u2, _, _ = self.geometry.curvature_tria()
+                    else:
+                        u1, u2 = self._aniso_basis[:, 0], self._aniso_basis[:, 1]
 
                     # Map hetero vertices to triangles
                     if self.hetero is None:
@@ -431,12 +496,13 @@ class EigenSolver(Solver):
         n_modes: int,
         hetero: NDArray[np.floating] | None = None,
         aniso: NDArray[np.floating] | None = None,
+        aniso_basis: tuple[NDArray[np.floating], NDArray[np.floating]] | None = None,
         lump: bool = False,
         set_emode1: bool = True,
         align_emodes: bool = True,
         sigma: float = -0.01, # EASIEST way is to hard-code this to LaPy default (2026/03)
         seed: int | Generator | None = 0, 
-        v0: NDArray[np.floating] | None = None
+        v0: NDArray[np.floating] | None = None,
     ) -> EigenSolver:
         """
         Solves the generalized eigenvalue problem for the Laplace-Beltrami operator, optionally
@@ -456,11 +522,13 @@ class EigenSolver(Solver):
             :func:`~neuromodes.stats.sigmoid_rescale`). Default is ``None``.
         aniso : array-like, optional
             For surface meshes, triangle-level directional anisotropy factors of shape
-            ``(n_triangles, 2)``. The two columns correspond to each triangle's local principal
-            tangent directions used by the anisotropic finite element formulation. Anisotropy is
-            not supported for volume meshes. If ``None``, diffusion is isotropic.
-            Use :meth:`compute_gradient_aniso` or :meth:`compute_curvature_aniso` to
-            construct this array. Default is ``None``.
+            ``(n_triangles, 2)``. The factors are interpreted in the curvature frame unless
+            ``aniso_basis`` is provided. Anisotropy is not supported for volume meshes. If
+            ``None``, diffusion is isotropic. Default is ``None``.
+        aniso_basis : tuple of array-like, optional
+            Per-triangle tangent directions for ``aniso``. Use the directions returned by
+            :meth:`compute_gradient_aniso` to align anisotropy with a map gradient. If omitted,
+            the curvature frame is used. See :meth:`compute_lbo` for details. Default is ``None``.
         lump: bool, optional
             Whether to use the lumped (i.e., diagonal) mass matrix. Note that the lumped mass can be
             obtained from the consistent mass by simply summing either rows or columns onto the
@@ -514,7 +582,7 @@ class EigenSolver(Solver):
                 raise ValueError(f"v0 must have shape (n_verts,) = {(self.n_verts,)}.")
             
         # Ensure LBO is consistent with lump/hetero config
-        self.compute_lbo(lump, hetero, aniso)
+        self.compute_lbo(lump, hetero, aniso, aniso_basis)
 
         # Solve the eigenvalue problem
         evals, emodes = self.eigs(k=n_modes, sigma=sigma, v0=v0, rng=seed)
@@ -570,6 +638,8 @@ class EigenSolver(Solver):
                 f.create_dataset('hetero', data=self.hetero)
             if self.aniso is not None:
                 f.create_dataset('aniso', data=self.aniso)
+            if self.aniso_basis is not None:
+                f.create_dataset('aniso_basis', data=self.aniso_basis)
             f.create_dataset('emodes', data=self.emodes[:, :n_modes])
             f.create_dataset('evals', data=self.evals[:n_modes])
 
@@ -622,6 +692,7 @@ class EigenSolver(Solver):
             lump = bool(f.attrs['lump'])
             hetero = f['hetero'][()] if 'hetero' in f else None
             aniso = f["aniso"][()] if "aniso" in f else None
+            aniso_basis = f["aniso_basis"][()] if "aniso_basis" in f else None
             use_cholmod = bool(f.attrs['use_cholmod'])
             n_verts = int(f.attrs['n_verts'])
 
@@ -657,6 +728,7 @@ class EigenSolver(Solver):
         solver._lump = lump
         solver._hetero = hetero
         solver._aniso = aniso
+        solver._aniso_basis = aniso_basis
         solver._emodes = emodes
         solver._evals = evals
         solver.use_cholmod = use_cholmod

@@ -325,10 +325,9 @@ def compute_gradient_aniso(
     geometry: TriaMesh,
     aniso_map: NDArray[np.floating],
     beta: float = 1.0,
-    smoothit: int = 3,
-) -> NDArray[np.floating]:
+) -> tuple[NDArray[np.floating], NDArray[np.floating], NDArray[np.floating]]:
     """
-    Compute triangle-level directional anisotropy from the gradient of a scalar map.
+    Compute gradient-aligned directions and triangle-level anisotropy from a scalar map.
 
     Positive ``beta`` enhances diffusion parallel to the gradient of ``aniso_map`` and
     reduces diffusion perpendicular to it. Negative ``beta`` has the opposite effect.
@@ -341,16 +340,16 @@ def compute_gradient_aniso(
         Scalar map of shape ``(n_verts,)`` used to define the direction of anisotropy.
     beta : float, optional
         Strength of directional anisotropy. Default is ``1.0``.
-    smoothit : int, optional
-        Number of smoothing iterations used when computing principal curvature
-        directions. Default is ``3``.
 
     Returns
     -------
-    numpy.ndarray
-        Directional anisotropy factors of shape ``(n_triangles, 2)``. The two columns
-        correspond to the local principal tangent directions returned by
-        ``TriaMesh.curvature_tria()``.
+    tuple of numpy.ndarray
+        ``(u1, u2, factors)``. ``u1`` is the unit map-gradient direction and ``u2`` is
+        the perpendicular tangent direction, each of shape ``(n_triangles, 3)``.
+        ``factors`` has shape ``(n_triangles, 2)``. LaPy's FEM convention cross-couples
+        these coefficients with the gradient axes, so the first factor acts across
+        ``u1`` and the second along it. Their product is one, with factors
+        ``(exp(-σ), exp(σ))`` for ``σ = beta * normalized_gradient_magnitude``.
     """
     from lapy.diffgeo import tria_compute_gradient
 
@@ -360,37 +359,52 @@ def compute_gradient_aniso(
             f"aniso_map must have shape (n_verts,) = ({geometry.v.shape[0]},)."
         )
 
-    # Standardize the scalar map
-    aniso_map = (aniso_map - aniso_map.mean()) / aniso_map.std()
+    # Standardize the scalar map; a constant map has no gradient and yields isotropy.
+    map_std = aniso_map.std()
+    if map_std == 0:
+        aniso_map = np.zeros_like(aniso_map, dtype=float)
+    else:
+        aniso_map = (aniso_map - aniso_map.mean()) / map_std
 
-    # Compute 3D gradient at each triangle
-    u1, u2, _, _ = geometry.curvature_tria(smoothit=smoothit)
-
-    # Compute and project the surface gradient onto the local tangent basis
+    # Compute the surface gradient
     grad = tria_compute_gradient(geometry, aniso_map)
-    grad_u1 = np.sum(grad * u1, axis=1) # component in u1 direction
-    grad_u2 = np.sum(grad * u2, axis=1) # component in u2 direction
+    # Defensive measure to ensure gradient is tangetial to the surface by removing tiny 
+    # out-of-plane errors from flaoting point arithmetic. TODO: consider whether this is 
+    # necessary, since tria_compute_gradient should already return a tangential gradient. 
+    normals = geometry.tria_normals()
+    grad -= np.sum(grad * normals, axis=1, keepdims=True) * normals
 
-    # Compute gradient magnitude and normalize to [0, 1] range
-    grad_mag = np.sqrt(grad_u1**2 + grad_u2**2)
-    grad_mag_norm = grad_mag / np.maximum(grad_mag.max(), 1e-10)
-
-    # Compute unit gradient directions (avoid division by zero)
-    grad_u1_unit = grad_u1 / np.maximum(grad_mag, 1e-10)
-    grad_u2_unit = grad_u2 / np.maximum(grad_mag, 1e-10)
-
-    # Symmetric exponential anisotropy: preserves determinant (aniso_u1 * aniso_u2 = 1)
-    # FEM cross-coupling: grad_u2 component scales u1 diffusion (R^T D R, R=[0,-1;1,0])
-    aniso_u1 = np.exp(
-        beta * grad_mag_norm * (grad_u2_unit**2 - grad_u1_unit**2) / 2
+    # Use a local triangle edge to give zero-gradient triangles a valid tangent frame.
+    grad_mag = np.linalg.norm(grad, axis=1)
+    has_gradient = grad_mag > 1e-10
+    u1 = np.empty_like(grad)
+    u1[has_gradient] = grad[has_gradient] / grad_mag[has_gradient, np.newaxis]
+ 
+    # Use a triangle edge as a fallback for triangles with zero gradient
+    fallback = geometry.v[geometry.t[:, 1]] - geometry.v[geometry.t[:, 0]]
+    # TODO: consider whether the following line is necessary
+    fallback -= np.sum(fallback * normals, axis=1, keepdims=True) * normals
+    fallback_mag = np.linalg.norm(fallback, axis=1)
+    needs_fallback = ~has_gradient
+    # Another defensive measure
+    if np.any(needs_fallback & (fallback_mag <= 1e-10)):
+        raise ValueError("Cannot construct a tangent frame for a degenerate triangle.")
+    u1[needs_fallback] = (
+        fallback[needs_fallback] / fallback_mag[needs_fallback, np.newaxis]
     )
-    aniso_u2 = np.exp(
-        beta * grad_mag_norm * (grad_u1_unit**2 - grad_u2_unit**2) / 2
+    u2 = np.cross(normals, u1)
+
+    # Normalize by the 95th percentile so a few large gradients do not suppress contrast.
+    grad_mag_norm = np.minimum(
+        1.0, grad_mag / max(np.percentile(grad_mag, 95), 1e-10)
     )
+    strength = beta * grad_mag_norm
+    aniso_u1 = np.exp(-strength)
+    aniso_u2 = np.exp(strength)
 
     aniso_tria = np.column_stack((aniso_u1, aniso_u2))
 
-    return aniso_tria
+    return u1, u2, aniso_tria
 
 def compute_curvature_aniso(
     geometry: TriaMesh,

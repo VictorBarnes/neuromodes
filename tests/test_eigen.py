@@ -2,7 +2,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from lapy import TetMesh
+from lapy import TetMesh, TriaMesh
 from lapy.shapedna import normalize_ev
 
 from neuromodes.eigen import EigenSolver, align_basis, get_eigengroup_inds, is_orthonormal_basis
@@ -121,14 +121,153 @@ def test_gradient_aniso(surf_medmask):
 
     aniso_map = np.random.default_rng(0).standard_normal(aniso_solver.n_verts)
 
-    aniso = aniso_solver.compute_gradient_aniso(aniso_map, beta=1.0)
+    u1, u2, aniso = aniso_solver.compute_gradient_aniso(aniso_map, beta=1.0)
 
     assert aniso.shape == (aniso_solver.n_cells, 2), \
         'Gradient-based anisotropy does not have shape (n_triangles, 2).'
+    assert u1.shape == u2.shape == (aniso_solver.n_cells, 3), \
+        'Gradient-based tangent directions do not have shape (n_triangles, 3).'
     assert np.all(np.isfinite(aniso)), \
         'Gradient-based anisotropy contains non-finite values.'
     assert np.all(aniso > 0), \
         'Gradient-based anisotropy contains non-positive directional factors.'
+    np.testing.assert_allclose(aniso[:, 0] * aniso[:, 1], 1)
+
+def test_gradient_aniso_planar_frame_and_basis():
+    vertices = np.array([
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+    ])
+    triangles = np.array([[0, 1, 2], [0, 2, 3]])
+    geometry = TriaMesh(v=vertices, t=triangles)
+    solver = EigenSolver(geometry)
+    beta = 0.7
+
+    u1, u2, factors = solver.compute_gradient_aniso(vertices[:, 0], beta=beta)
+    np.testing.assert_allclose(u1, np.tile([1.0, 0.0, 0.0], (2, 1)))
+    np.testing.assert_allclose(u2, np.tile([0.0, 1.0, 0.0], (2, 1)))
+    np.testing.assert_allclose(factors, np.tile([np.exp(-beta), np.exp(beta)], (2, 1)))
+
+    solver.compute_lbo(aniso=factors, aniso_basis=(u1, u2))
+    gradient_frame_stiffness = solver.stiffness.toarray()
+    isotropic_solver = EigenSolver(geometry)
+    isotropic_stiffness = isotropic_solver.stiffness.toarray()
+    np.testing.assert_allclose(
+        vertices[:, 0] @ gradient_frame_stiffness @ vertices[:, 0],
+        np.exp(beta) * (vertices[:, 0] @ isotropic_stiffness @ vertices[:, 0]),
+    )
+    np.testing.assert_allclose(
+        vertices[:, 1] @ gradient_frame_stiffness @ vertices[:, 1],
+        np.exp(-beta) * (vertices[:, 1] @ isotropic_stiffness @ vertices[:, 1]),
+    )
+
+    explicit_stiffness = np.zeros_like(gradient_frame_stiffness)
+    for cell_ind, triangle in enumerate(triangles):
+        points = vertices[triangle]
+        twice_area = np.linalg.norm(np.cross(points[1] - points[0], points[2] - points[0]))
+        normal = np.cross(points[1] - points[0], points[2] - points[0]) / twice_area
+        shape_gradients = np.array([
+            np.cross(normal, points[2] - points[1]),
+            np.cross(normal, points[0] - points[2]),
+            np.cross(normal, points[1] - points[0]),
+        ]) / twice_area
+        diffusion = (
+            factors[cell_ind, 1] * np.outer(u1[cell_ind], u1[cell_ind])
+            + factors[cell_ind, 0] * np.outer(u2[cell_ind], u2[cell_ind])
+        )
+        local_stiffness = (
+            0.5 * twice_area * shape_gradients @ diffusion @ shape_gradients.T
+        )
+        explicit_stiffness[np.ix_(triangle, triangle)] += local_stiffness
+    np.testing.assert_allclose(
+        gradient_frame_stiffness, explicit_stiffness, rtol=1e-14, atol=1e-14
+    )
+
+    solver.compute_lbo(aniso=factors, aniso_basis=(u2, -u1))
+    rotated_frame_stiffness = solver.stiffness.toarray()
+    assert not np.allclose(gradient_frame_stiffness, rotated_frame_stiffness)
+
+    with pytest.raises(ValueError, match="aniso_basis requires aniso"):
+        EigenSolver(geometry).compute_lbo(aniso_basis=(u1, u2))
+
+def test_gradient_aniso_uses_clipped_95th_percentile(monkeypatch):
+    import lapy.diffgeo
+    from neuromodes.mesh import compute_gradient_aniso
+
+    vertices = np.array([
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [2.0, 0.0, 0.0],
+        [3.0, 0.0, 0.0],
+        [2.0, 1.0, 0.0],
+    ])
+    geometry = TriaMesh(v=vertices, t=np.array([[0, 1, 2], [3, 4, 5]]))
+    gradients = np.array([[1.0, 0.0, 0.0], [100.0, 0.0, 0.0]])
+    monkeypatch.setattr(lapy.diffgeo, "tria_compute_gradient", lambda *_: gradients.copy())
+
+    _, _, factors = compute_gradient_aniso(
+        geometry, np.arange(vertices.shape[0]), beta=0.5
+    )
+    expected_magnitude = np.minimum(
+        1.0, np.array([1.0, 100.0]) / np.percentile([1.0, 100.0], 95)
+    )
+    np.testing.assert_allclose(factors[:, 0], np.exp(-0.5 * expected_magnitude))
+    np.testing.assert_allclose(factors[:, 1], np.exp(0.5 * expected_magnitude))
+
+def test_gradient_aniso_constant_map_is_isotropic(surf_medmask):
+    surf, medmask = surf_medmask
+    solver = EigenSolver(surf, mask=medmask)
+
+    u1, u2, factors = solver.compute_gradient_aniso(
+        np.ones(solver.n_verts), beta=1.0
+    )
+
+    np.testing.assert_allclose(factors, 1)
+    np.testing.assert_allclose(np.linalg.norm(u1, axis=1), 1)
+    np.testing.assert_allclose(np.linalg.norm(u2, axis=1), 1)
+    np.testing.assert_allclose(np.sum(u1 * u2, axis=1), 0, atol=1e-10)
+
+def test_aniso_basis_h5_roundtrip_rebuilds_stiffness(tmp_path):
+    vertices = np.array([
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+    ])
+    geometry = TriaMesh(v=vertices, t=np.array([[0, 1, 2], [0, 2, 3]]))
+    solver = EigenSolver(geometry)
+    u1, u2, factors = solver.compute_gradient_aniso(vertices[:, 0], beta=0.6)
+    solver.solve(3, aniso=factors, aniso_basis=(u1, u2))
+
+    h5_path = tmp_path / "gradient_aniso.h5"
+    solver.write_h5(h5_path, mode="w")
+    restored = EigenSolver.read_h5(h5_path)
+
+    assert restored.aniso_basis.shape == (geometry.t.shape[0], 2, 3)
+    np.testing.assert_allclose(restored.aniso_basis[:, 0], u1)
+    np.testing.assert_allclose(restored.aniso_basis[:, 1], u2)
+    expected_stiffness = solver.stiffness.toarray()
+    restored._stiffness = None
+    np.testing.assert_allclose(restored.stiffness.toarray(), expected_stiffness)
+
+def test_read_h5_without_aniso_basis_uses_curvature_frame(tmp_path):
+    vertices = np.array([
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+    ])
+    geometry = TriaMesh(v=vertices, t=np.array([[0, 1, 2], [0, 2, 3]]))
+    solver = EigenSolver(geometry).solve(2)
+    h5_path = tmp_path / "without_basis.h5"
+    solver.write_h5(h5_path, mode="w")
+
+    restored = EigenSolver.read_h5(h5_path)
+
+    assert restored.aniso_basis is None
 
 def test_invalid_gradient_aniso_shape(surf_medmask):
     surf, medmask = surf_medmask
@@ -146,11 +285,11 @@ def test_gradient_aniso_beta_zero(surf_medmask):
     aniso_solver = EigenSolver(surf, mask=medmask)
     aniso_map = np.random.default_rng(0).standard_normal(aniso_solver.n_verts)
 
-    aniso = aniso_solver.compute_gradient_aniso(aniso_map, beta=0.0)
+    u1, u2, aniso = aniso_solver.compute_gradient_aniso(aniso_map, beta=0.0)
 
     homo_iso_solver = EigenSolver(aniso_solver.geometry).solve(10, seed=0)
     homo_aniso_solver = EigenSolver(aniso_solver.geometry).solve(
-        10, aniso=aniso, seed=0
+        10, aniso=aniso, aniso_basis=(u1, u2), seed=0
     )
     np.testing.assert_allclose(
         homo_aniso_solver.stiffness.toarray(), homo_iso_solver.stiffness.toarray(),
@@ -227,10 +366,10 @@ def test_aniso_modes(surf_medmask):
     surf, medmask = surf_medmask
     aniso_solver = EigenSolver(surf, mask=medmask)
     aniso_map = np.random.default_rng(0).standard_normal(aniso_solver.n_verts)
-    aniso = aniso_solver.compute_gradient_aniso(aniso_map, beta=1.0)
+    u1, u2, aniso = aniso_solver.compute_gradient_aniso(aniso_map, beta=1.0)
 
     aniso_solver = EigenSolver(aniso_solver.geometry).solve(
-        10, aniso=aniso, seed=0
+        10, aniso=aniso, aniso_basis=(u1, u2), seed=0
     )
 
     assert np.all(np.diff(aniso_solver.evals) > 0), \
